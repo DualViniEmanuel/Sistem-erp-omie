@@ -106,49 +106,201 @@ def _flag_ativa(valor):
     return bool(pd.notna(valor) and valor)
 
 
-def _dividir_quantidade(qtd):
-    """
-    Divide uma quantidade em duas partes (primeira >= segunda), preservando a soma original.
+def _chave_produto(valor, fallback):
+    """Normaliza código/descrição do produto para balanceamento consistente entre pedidos."""
+    texto = formatar_valor_texto(valor)
+    if not texto:
+        return fallback
+    return re.sub(r"\s+", " ", texto).upper()
 
-    Para inteiros ímpares, a primeira parte fica com 1 unidade a mais (ceil / floor):
-    5 -> (3, 2), 6 -> (3, 3), 7 -> (4, 3), 20 -> (10, 10), 1 -> (1, 0).
-    Para quantidades fracionárias, divide igualmente preservando a soma exata.
-    """
+
+def _extrair_quantidade_numerica(qtd):
+    """Converte uma quantidade para int (se inteira) ou float (se fracionária)."""
     if isinstance(qtd, (int, np.integer)) and not isinstance(qtd, bool):
-        inteiro = int(qtd)
-        if inteiro <= 0:
-            return inteiro, 0
-        return (inteiro + 1) // 2, inteiro // 2
-
+        return int(qtd)
     numero = normalizar_numero(qtd)
     if numero is None:
         raise ValueError(f"Quantidade inválida para divisão: {qtd!r}")
-
-    if numero <= 0:
-        return formatar_quantidade_excel(numero), 0
-
     if numero.is_integer():
-        inteiro = int(numero)
-        return (inteiro + 1) // 2, inteiro // 2
+        return int(numero)
+    return numero
 
-    primeira = round(numero / 2.0, 6)
-    segunda = round(numero - primeira, 6)
-    return primeira, segunda
+
+def _loja_e_indivisivel(df):
+    """Retorna True quando é matematicamente impossível gerar 2 partes positivas para a loja."""
+    qtds_positivas = []
+    for valor in df["QTD"]:
+        qtd = _extrair_quantidade_numerica(valor)
+        if qtd > 0:
+            qtds_positivas.append(qtd)
+    if not qtds_positivas:
+        return True
+    if len(qtds_positivas) == 1 and isinstance(qtds_positivas[0], int) and qtds_positivas[0] <= 1:
+        return True
+    return False
+
+
+def _dividir_uma_passada(itens_ativos):
+    """
+    Executa uma passada de divisão 50/50 balanceada por produto entre as lojas ativas.
+
+    Para cada produto com soma total inteira T entre os pedidos divididos:
+      - Se T for par: soma na Parte 1 = T/2 e soma na Parte 2 = T/2 (ex.: 14 -> 7 e 7).
+      - Se T for ímpar: soma na Parte 1 = (T+1)/2 e soma na Parte 2 = (T-1)/2 (ex.: 19 -> 10 e 9).
+    Cada item individual permanece dividido 50/50 (diferença máxima de 1 unidade para ímpares)
+    e a escolha de quais lojas recebem a unidade extra equilibra o total geral de cada loja.
+    """
+    pares_por_loja = {}
+    impares_por_produto = {}
+    ordem_aparicao_produto = {}
+    tem_coluna_produto = all("PRODUTO" in df.columns for _, _, df in itens_ativos)
+
+    for ordem_loja, loja, df in itens_ativos:
+        pares = []
+        for row_idx in range(len(df)):
+            qtd = _extrair_quantidade_numerica(df["QTD"].iat[row_idx])
+            if qtd <= 0:
+                pares.append((qtd, 0))
+            elif isinstance(qtd, int):
+                if qtd % 2 == 0:
+                    metade = qtd // 2
+                    pares.append((metade, metade))
+                else:
+                    pares.append(None)
+                    fallback = f"__linha_{ordem_loja}_{row_idx}"
+                    chave = (
+                        _chave_produto(df["PRODUTO"].iat[row_idx], fallback)
+                        if tem_coluna_produto
+                        else fallback
+                    )
+                    if chave not in ordem_aparicao_produto:
+                        ordem_aparicao_produto[chave] = len(ordem_aparicao_produto)
+                    impares_por_produto.setdefault(chave, []).append(
+                        (ordem_loja, loja, row_idx, qtd)
+                    )
+            else:
+                primeira = round(qtd / 2.0, 6)
+                segunda = round(qtd - primeira, 6)
+                pares.append((primeira, segunda))
+
+        pares_por_loja[loja] = pares
+
+    # Fixa primeiro produtos com menos ocorrências ímpares (ex.: ímpares únicos vão para Parte 1)
+    # e usa os produtos com mais ocorrências para equilibrar o saldo (Parte 1 - Parte 2) por loja.
+    chaves_ordenadas = sorted(
+        impares_por_produto.keys(),
+        key=lambda c: (len(impares_por_produto[c]), ordem_aparicao_produto[c]),
+    )
+    saldo_loja = {loja: 0 for _, loja, _ in itens_ativos}
+
+    for chave in chaves_ordenadas:
+        ocorrencias = impares_por_produto[chave]
+        extras_p1 = (len(ocorrencias) + 1) // 2
+
+        escolhidos_idx = set()
+        for _ in range(extras_p1):
+            melhor_pos = min(
+                (i for i in range(len(ocorrencias)) if i not in escolhidos_idx),
+                key=lambda i: (
+                    saldo_loja[ocorrencias[i][1]],
+                    0 if ocorrencias[i][3] == 1 else 1,
+                    ocorrencias[i][0],
+                    ocorrencias[i][2],
+                ),
+            )
+            escolhidos_idx.add(melhor_pos)
+            _, loja_esc, row_esc, inteiro_esc = ocorrencias[melhor_pos]
+            pares_por_loja[loja_esc][row_esc] = ((inteiro_esc + 1) // 2, inteiro_esc // 2)
+            saldo_loja[loja_esc] += 1
+
+        for i, (_, loja_rest, row_rest, inteiro_rest) in enumerate(ocorrencias):
+            if i not in escolhidos_idx:
+                pares_por_loja[loja_rest][row_rest] = (inteiro_rest // 2, (inteiro_rest + 1) // 2)
+                saldo_loja[loja_rest] -= 1
+
+    resultado = {}
+    for _, loja, df in itens_ativos:
+        pares = pares_por_loja[loja]
+        primeira_metade = df.copy()
+        segunda_metade = df.copy()
+
+        primeira_metade["QTD"] = [par[0] for par in pares]
+        segunda_metade["QTD"] = [par[1] for par in pares]
+
+        # Remove linhas zeradas em ambas as metades (ex.: item com QTD = 1 vai apenas para 1 parte)
+        primeira_metade = primeira_metade[primeira_metade["QTD"] > 0].reset_index(drop=True)
+        segunda_metade = segunda_metade[segunda_metade["QTD"] > 0].reset_index(drop=True)
+
+        if "TOTAL_ITEM" in df.columns and "PRECO" in df.columns:
+            primeira_metade["TOTAL_ITEM"] = primeira_metade["QTD"] * primeira_metade["PRECO"]
+            segunda_metade["TOTAL_ITEM"] = segunda_metade["QTD"] * segunda_metade["PRECO"]
+
+        resultado[loja] = (primeira_metade, segunda_metade)
+
+    return resultado
+
+
+def dividir_lote_pedidos(pedidos_por_loja):
+    """
+    Divide um lote de pedidos de lojas em duas partes (50/50) balanceando os arredondamentos
+    de quantidades ímpares por produto entre todas as lojas efetivamente divididas.
+
+    Args:
+        pedidos_por_loja: iterável de tuplas (nome_loja, dados_loja_df)
+
+    Returns:
+        dict {nome_loja: lista_de_DataFrames} (2 DataFrames se dividido, 1 se indivisível, [] se vazio)
+    """
+    resultado = {}
+    ativos = []
+
+    for ordem, (loja, dados_loja) in enumerate(pedidos_por_loja):
+        if dados_loja is None or dados_loja.empty:
+            resultado[loja] = []
+            continue
+
+        df_limpo = dados_loja.copy().reset_index(drop=True)
+        if _loja_e_indivisivel(df_limpo):
+            resultado[loja] = [df_limpo]
+        else:
+            ativos.append((ordem, loja, df_limpo))
+
+    while ativos:
+        tentativa = _dividir_uma_passada(ativos)
+        novos_indivisiveis = set()
+
+        for _, loja, df_limpo in ativos:
+            p1, p2 = tentativa[loja]
+            if p1.empty or p2.empty:
+                novos_indivisiveis.add(loja)
+                resultado[loja] = [df_limpo]
+
+        if not novos_indivisiveis:
+            for _, loja, _ in ativos:
+                p1, p2 = tentativa[loja]
+                resultado[loja] = [p1, p2]
+            break
+
+        # Recalcula apenas com as lojas efetivamente divisíveis para manter o total 50/50 exato
+        ativos = [item for item in ativos if item[1] not in novos_indivisiveis]
+
+    return resultado
 
 
 def dividir_pedido(dados_loja, dividir=False):
     """
     Divide a quantidade (QTD) de cada item do pedido em duas metades se solicitado.
-    Para quantidades inteiras ímpares, a primeira metade fica com mais itens (ceil/floor).
-    Linhas zeradas na segunda metade são removidas; se a segunda metade ficar vazia,
-    retorna apenas o pedido original em uma única parte.
+    Para quantidades inteiras ímpares, a primeira metade fica com mais itens (ceil/floor),
+    balanceando linhas repetidas do mesmo produto quando existirem.
+    Linhas zeradas após a divisão são removidas; se não for possível formar 2 partes,
+    retorna o pedido original em uma única parte.
 
     Args:
         dados_loja: DataFrame com os dados da loja
         dividir: bool, se True divide as quantidades de cada item em 2 partes
 
     Returns:
-        Lista de DataFrames (1 se não dividir ou se não houver itens na 2ª parte; 2 se dividir)
+        Lista de DataFrames (1 se não dividir ou se indivisível; 2 se dividir)
     """
     if dados_loja is None or dados_loja.empty:
         return []
@@ -156,26 +308,47 @@ def dividir_pedido(dados_loja, dividir=False):
     if not _flag_ativa(dividir):
         return [dados_loja.copy().reset_index(drop=True)]
 
-    pares = [_dividir_quantidade(qtd) for qtd in dados_loja["QTD"]]
+    return dividir_lote_pedidos([("__unico__", dados_loja)])["__unico__"]
 
-    primeira_metade = dados_loja.copy().reset_index(drop=True)
-    segunda_metade = dados_loja.copy().reset_index(drop=True)
 
-    primeira_metade["QTD"] = [par[0] for par in pares]
-    segunda_metade["QTD"] = [par[1] for par in pares]
+def calcular_resumo_produtos_divididos(partes_por_loja):
+    """
+    Consolida o total de cada produto nas Partes 1 (- 1) e Partes 2 (- 2)
+    para conferência da divisão 50/50 do lote.
+    """
+    totais = {}
+    nomes_exibicao = {}
 
-    # Remove linhas onde a quantidade na segunda metade ficou zerada
-    segunda_metade = segunda_metade[segunda_metade["QTD"] > 0].reset_index(drop=True)
+    for partes in partes_por_loja.values():
+        if len(partes) != 2:
+            continue
+        p1, p2 = partes
+        for idx_parte, df_parte in enumerate((p1, p2)):
+            if "PRODUTO" not in df_parte.columns:
+                continue
+            for _, row in df_parte.iterrows():
+                nome = formatar_valor_texto(row["PRODUTO"]) or "(sem nome)"
+                chave = re.sub(r"\s+", " ", nome).upper()
+                if chave not in nomes_exibicao:
+                    nomes_exibicao[chave] = nome
+                    totais[chave] = [0.0, 0.0]
+                totais[chave][idx_parte] += float(row["QTD"])
 
-    if "TOTAL_ITEM" in primeira_metade.columns and "PRECO" in primeira_metade.columns:
-        primeira_metade["TOTAL_ITEM"] = primeira_metade["QTD"] * primeira_metade["PRECO"]
-        segunda_metade["TOTAL_ITEM"] = segunda_metade["QTD"] * segunda_metade["PRECO"]
-
-    # Evita gerar arquivo vazio/IndexError quando todos os itens têm QTD < 2
-    if segunda_metade.empty:
-        return [primeira_metade]
-
-    return [primeira_metade, segunda_metade]
+    linhas = []
+    for chave in sorted(nomes_exibicao.keys()):
+        q1, q2 = totais[chave]
+        q1_fmt = formatar_quantidade_excel(round(q1, 6))
+        q2_fmt = formatar_quantidade_excel(round(q2, 6))
+        total_fmt = formatar_quantidade_excel(round(q1 + q2, 6))
+        linhas.append(
+            {
+                "Produto": nomes_exibicao[chave],
+                "Total Original": total_fmt,
+                "Parte 1 (- 1)": q1_fmt,
+                "Parte 2 (- 2)": q2_fmt,
+            }
+        )
+    return linhas
 
 
 def formatar_numero_pedido_parte(pedido_base, num_parte, foi_dividido):
@@ -221,9 +394,14 @@ def carregar_dados_final(dados_file):
     raise ValueError("Nao foi possivel ler a aba FINAL com o layout esperado.")
 
 
-def gerar_zip_pedidos(df_cols, lojas_selecionadas, template_bytes, data_hoje=None):
+def gerar_zip_pedidos(
+    df_cols, lojas_selecionadas, template_bytes, data_hoje=None, partes_por_loja=None
+):
     """
     Gera o arquivo ZIP em memória com as planilhas preenchidas do template Omie.
+    Quando várias lojas são marcadas para dividir, balanceia os arredondamentos de itens
+    ímpares por produto para que o total consolidado fique exatamente 50/50
+    (ex.: 14 -> 7 e 7; 19 -> 10 e 9).
 
     Returns:
         Tupla (zip_bytes, resumo_arquivos, avisos)
@@ -233,6 +411,14 @@ def gerar_zip_pedidos(df_cols, lojas_selecionadas, template_bytes, data_hoje=Non
     resumo_arquivos = []
     avisos = []
     nomes_usados = set()
+
+    if partes_por_loja is None:
+        lote_para_dividir = [
+            (row["CLIENTE"], df_cols[df_cols["CLIENTE"] == row["CLIENTE"]].copy())
+            for _, row in lojas_selecionadas.iterrows()
+            if _flag_ativa(row["Dividir em 2?"])
+        ]
+        partes_por_loja = dividir_lote_pedidos(lote_para_dividir)
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED, False) as zip_file:
         for _, row in lojas_selecionadas.iterrows():
@@ -244,18 +430,25 @@ def gerar_zip_pedidos(df_cols, lojas_selecionadas, template_bytes, data_hoje=Non
                 continue
 
             # Obtém CNPJ e Nº do Pedido a partir de todos os itens da loja antes de dividir,
-            # evitando perda caso a 1ª linha tenha QTD = 1 e saia da 2ª parte.
+            # evitando perda caso alguma linha tenha QTD = 1 e saia de uma das partes.
             cnpj_loja = primeiro_valor_valido(dados_loja["CNPJ"])
             pedido_base = primeiro_valor_valido(dados_loja["PEDIDO"])
 
-            pedidos = dividir_pedido(dados_loja, dividir=dividir)
+            if dividir:
+                pedidos = partes_por_loja.get(loja)
+                if pedidos is None:
+                    pedidos = dividir_pedido(dados_loja, dividir=True)
+            else:
+                pedidos = [dados_loja.reset_index(drop=True)]
+
             foi_dividido = dividir and len(pedidos) > 1
 
             if dividir and not foi_dividido:
                 identificador = pedido_base if pedido_base else "sem número"
                 avisos.append(
                     f"A loja '{loja}' (pedido {identificador}) foi marcada para dividir, "
-                    "mas todos os itens possuem quantidade menor que 2. Foi gerado 1 único pedido."
+                    "mas não possui quantidades suficientes para gerar 2 partes. "
+                    "Foi gerado 1 único pedido."
                 )
 
             nome_loja_seguro = sanitizar_nome_arquivo(loja)
@@ -529,16 +722,25 @@ def main():
             )
 
             if st.button("Gerar e Baixar Pedidos em Lote (.ZIP)"):
+                lote_para_dividir = [
+                    (row["CLIENTE"], df_cols[df_cols["CLIENTE"] == row["CLIENTE"]].copy())
+                    for _, row in lojas_selecionadas.iterrows()
+                    if _flag_ativa(row["Dividir em 2?"])
+                ]
+                partes_por_loja = dividir_lote_pedidos(lote_para_dividir)
                 zip_bytes, resumo_arquivos, avisos = gerar_zip_pedidos(
                     df_cols=df_cols,
                     lojas_selecionadas=lojas_selecionadas,
                     template_bytes=template_bytes,
+                    partes_por_loja=partes_por_loja,
                 )
+                resumo_produtos = calcular_resumo_produtos_divididos(partes_por_loja)
                 st.session_state["ultimo_zip"] = {
                     "assinatura": assinatura_selecao,
                     "bytes": zip_bytes,
                     "file_name": f"pedidos_omie_{datetime.now().strftime('%d%m_%H%M')}.zip",
                     "resumo": resumo_arquivos,
+                    "resumo_produtos": resumo_produtos,
                     "avisos": avisos,
                 }
 
@@ -557,19 +759,60 @@ def main():
                     mime="application/zip",
                 )
 
+                resumo_produtos = ultimo_zip.get("resumo_produtos", [])
                 with st.expander("📄 Conferir arquivos gerados no ZIP", expanded=True):
                     df_resumo_zip = pd.DataFrame(ultimo_zip["resumo"])
-                    st.dataframe(
-                        df_resumo_zip,
-                        column_config={
-                            "Valor Total (R$)": st.column_config.NumberColumn(
-                                "Valor Total (R$)",
-                                format="R$ %.2f",
-                            ),
-                        },
-                        hide_index=True,
-                        **_kwargs_largura_total(st.dataframe),
-                    )
+                    if resumo_produtos:
+                        aba_arquivos, aba_produtos = st.tabs(
+                            ["📄 Arquivos no ZIP", "📊 Totais por Produto (50/50)"]
+                        )
+                        with aba_arquivos:
+                            st.dataframe(
+                                df_resumo_zip,
+                                column_config={
+                                    "Valor Total (R$)": st.column_config.NumberColumn(
+                                        "Valor Total (R$)",
+                                        format="R$ %.2f",
+                                    ),
+                                },
+                                hide_index=True,
+                                **_kwargs_largura_total(st.dataframe),
+                            )
+                        with aba_produtos:
+                            df_resumo_prod = pd.DataFrame(resumo_produtos)
+                            tot_orig = formatar_quantidade_excel(
+                                round(float(df_resumo_prod["Total Original"].sum()), 6)
+                            )
+                            tot_p1 = formatar_quantidade_excel(
+                                round(float(df_resumo_prod["Parte 1 (- 1)"].sum()), 6)
+                            )
+                            tot_p2 = formatar_quantidade_excel(
+                                round(float(df_resumo_prod["Parte 2 (- 2)"].sum()), 6)
+                            )
+                            cp1, cp2, cp3 = st.columns(3)
+                            with cp1:
+                                st.metric("Total Dividido (Qtd)", str(tot_orig))
+                            with cp2:
+                                st.metric("Total Parte 1 (- 1)", str(tot_p1))
+                            with cp3:
+                                st.metric("Total Parte 2 (- 2)", str(tot_p2))
+                            st.dataframe(
+                                df_resumo_prod,
+                                hide_index=True,
+                                **_kwargs_largura_total(st.dataframe),
+                            )
+                    else:
+                        st.dataframe(
+                            df_resumo_zip,
+                            column_config={
+                                "Valor Total (R$)": st.column_config.NumberColumn(
+                                    "Valor Total (R$)",
+                                    format="R$ %.2f",
+                                ),
+                            },
+                            hide_index=True,
+                            **_kwargs_largura_total(st.dataframe),
+                        )
         else:
             st.warning("Selecione as lojas na tabela para gerar os arquivos.")
 
